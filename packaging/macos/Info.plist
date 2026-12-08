@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>VoxMIDI</string>
+  <key>CFBundleDisplayName</key><string>VoxMIDI</string>
+  <key>CFBundleIdentifier</key><string>io.github.liamhiggins2011.voxmidi</string>
+  <key>CFBundleExecutable</key><string>voxmidi</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>VERSION</string>
+  <key>CFBundleVersion</key><string>VERSION</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>VoxMIDI listens to your voice to turn it into MIDI notes and drum hits.</string>
+</dict>
+</plist>
