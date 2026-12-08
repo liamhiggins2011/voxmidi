@@ -39,6 +39,7 @@ enum Tab {
 enum Act {
     Train(usize, usize),
     FindMic,
+    TestMidi,
     QuickSetup,
     StopTrain,
     Clear(usize),
@@ -171,6 +172,10 @@ impl App {
                 if self.scan.is_none() {
                     self.quick = Quick::Off;
                 }
+                return;
+            }
+            Act::TestMidi => {
+                self.engine.test_midi();
                 return;
             }
             Act::QuickSetup => {
@@ -340,7 +345,7 @@ impl App {
                 };
                 egui::ComboBox::from_id_salt("indev")
                     .selected_text(dev_label)
-                    .width(170.0)
+                    .width(160.0)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut s.input_device, None, "Default microphone");
                         for (k, l) in &self.inputs {
@@ -376,7 +381,7 @@ impl App {
                     PortChoice::Virtual => "VoxMIDI Out (virtual)".to_string(),
                     PortChoice::Port(n) => n.clone(),
                 };
-                egui::ComboBox::from_id_salt("port").selected_text(label).width(190.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("port").selected_text(label).width(160.0).show_ui(ui, |ui| {
                     if ui.selectable_label(port == PortChoice::Off, "Off").clicked() {
                         acts.push(Act::Port(PortChoice::Off));
                     }
@@ -389,12 +394,16 @@ impl App {
                         }
                     }
                 });
+                if ui.button("Test").on_hover_text("Send a few notes and drum hits so you can check your music app hears VoxMIDI").clicked() {
+                    acts.push(Act::TestMidi);
+                }
                 if ui.button("Panic").on_hover_text("Silence every note").clicked() {
                     acts.push(Act::Panic);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().slider_width = 70.0;
                     ui.add(egui::Slider::new(&mut s.monitor_vol, 0.0..=1.0).show_value(false));
-                    ui.checkbox(&mut s.monitor, "Hear practice synth");
+                    ui.checkbox(&mut s.monitor, "Synth").on_hover_text("Hear the built-in practice synth. Turn off when playing into your music app.");
                 });
             });
         });
@@ -732,6 +741,14 @@ fn guide(ui: &mut Ui, s: &mut Settings, heard: bool, calib_left: Option<f32>, gs
                         mode_button(ui, "Both", true, true, s);
                     });
                     ui.label(RichText::new("Pick one to avoid stray drum hits while singing, or stray notes while beatboxing.").small().color(DIM));
+                    ui.label(RichText::new("Or start from a preset:").small().color(DIM));
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, (name, hint)) in dsp::PRESETS.iter().enumerate() {
+                            if ui.small_button(*name).on_hover_text(*hint).clicked() {
+                                dsp::apply_preset(s, i);
+                            }
+                        }
+                    });
                 });
                 let trained = s.slots.iter().filter(|x| !x.examples.is_empty()).count();
                 step(ui, 3, "Teach your drum sounds", trained >= 2, w, |ui| {
@@ -740,14 +757,19 @@ fn guide(ui: &mut Ui, s: &mut Settings, heard: bool, calib_left: Option<f32>, gs
                         acts.push(Act::TeachAll);
                     }
                 });
-                let connected = midi_status.starts_with("sending");
+                let connected = ["sending", "reconnected", "test sent"].iter().any(|p| midi_status.starts_with(p));
                 step(ui, 4, "Play into your music app", connected, w, |ui| {
                     ui.label(
                         RichText::new("In your music app, turn on the MIDI input \"VoxMIDI Out\" and arm a track with an instrument. Notes use channel 1, drums channel 10.")
                             .small()
                             .color(DIM),
                     );
-                    ui.label(RichText::new(midi_status).small().color(if connected { TEAL } else { AMBER }));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Send test notes").on_hover_text("Plays C-E-G and kick, snare, hat into your music app").clicked() {
+                            acts.push(Act::TestMidi);
+                        }
+                        ui.label(RichText::new(midi_status).small().color(if connected { TEAL } else { AMBER }));
+                    });
                 });
             });
         });

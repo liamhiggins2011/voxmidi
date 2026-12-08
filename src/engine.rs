@@ -109,6 +109,34 @@ impl Engine {
         Engine { shared, _streams: streams, _capture: capture, syn_tx: syn2, midi_tx: midi2, pass_tx, out_sr }
     }
 
+    /// Send a short phrase (C-E-G, then kick, snare, hat) so you can check the DAW receives MIDI.
+    pub fn test_midi(&self) {
+        let (pc, tc) = {
+            let g = self.shared.lock().unwrap();
+            (g.settings.pitch_ch & 15, g.settings.trig_ch & 15)
+        };
+        let (midi, sh) = (self.midi_tx.clone(), self.shared.clone());
+        std::thread::spawn(move || {
+            let send = |m: Vec<u8>| {
+                sh.lock().unwrap().midi_sent += 1;
+                let _ = midi.send(m);
+            };
+            for n in [60u8, 64, 67] {
+                send(vec![0x90 | pc, n, 100]);
+                std::thread::sleep(Duration::from_millis(280));
+                send(vec![0x80 | pc, n, 0]);
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            for n in [36u8, 38, 42] {
+                send(vec![0x90 | tc, n, 110]);
+                std::thread::sleep(Duration::from_millis(60));
+                send(vec![0x80 | tc, n, 0]);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            sh.lock().unwrap().midi_status = "test sent: 3 notes on your melody channel, then kick, snare, hat".into();
+        });
+    }
+
     pub fn start_recording(&self) {
         let mut g = self.shared.lock().unwrap();
         if g.rec == RecState::Playing {

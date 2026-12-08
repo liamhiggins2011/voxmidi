@@ -153,6 +153,35 @@ impl Default for Settings {
     }
 }
 
+pub const PRESETS: [(&str, &str); 4] = [
+    ("Bass line", "Low single notes, steady pitch"),
+    ("Lead melody", "Your range, with smart pitch bend"),
+    ("Beatbox kit", "Drums only, no stray notes"),
+    ("Chord pads", "Triads an octave down, vowels move CCs"),
+];
+
+/// One-click starting points. Keeps the key, scale, channels, mic and trained sounds.
+pub fn apply_preset(s: &mut Settings, which: usize) {
+    match which {
+        0 => {
+            (s.pitch_on, s.triggers_on, s.cc_on) = (true, false, true);
+            (s.octave, s.chord, s.stickiness, s.bend_on) = (-2, 0, 0.5, false);
+        }
+        1 => {
+            (s.pitch_on, s.triggers_on, s.cc_on) = (true, false, true);
+            (s.octave, s.chord, s.stickiness, s.bend_on, s.bend_smart) = (0, 0, 0.3, true, true);
+        }
+        2 => {
+            (s.pitch_on, s.triggers_on, s.cc_on) = (false, true, false);
+        }
+        3 => {
+            (s.pitch_on, s.triggers_on, s.cc_on) = (true, false, true);
+            (s.octave, s.chord, s.stickiness, s.bend_on) = (-1, 1, 0.6, false);
+        }
+        _ => {}
+    }
+}
+
 /// Notes for a chord built on `root`, using the enabled scale notes when possible.
 pub fn chord_notes(root: i32, mode: usize, mask: &[bool; 12]) -> Vec<i32> {
     match mode {
