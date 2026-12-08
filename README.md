@@ -2,7 +2,7 @@
 
 **Turn your voice into MIDI.** Sing a melody and it plays your synth. Beatbox and it plays your drum rack. Shape vowels and it moves your filters.
 
-VoxMIDI is a standalone app that listens to your microphone and sends MIDI to **any DAW**: Ableton Live, Logic, FL Studio, Bitwig, REAPER, Ardour, Cubase, Studio One, and anything else that takes MIDI input. It runs on Windows, macOS and Linux.
+VoxMIDI comes as a **plugin** (VST3 + CLAP) you drop on a track, and as a **standalone app**. Either way it listens to your voice and sends MIDI to **any DAW**: Ableton Live, Logic, FL Studio, Bitwig, REAPER, Ardour, Cubase, Studio One, and anything else that takes MIDI input. It runs on Windows, macOS and Linux.
 
 ![VoxMIDI](shots/easy.png)
 
@@ -15,11 +15,33 @@ VoxMIDI is a standalone app that listens to your microphone and sends MIDI to **
 | **Expression → CC** | Loudness → CC 11, brightness → CC 74, and three trainable vowels ("Ooh", "Aah", "Eee") → CC 20/21/22. You can map them to anything. |
 | **Practice synth** | A built-in synth and drum kit so you can hear what you're doing without a DAW. |
 | **Record & replay** | Capture a take and audition it through the analysis again. |
+| **Smart beatbox matching** | Learns which features tell *your* sounds apart, and looks at how each sound changes over time, so it can tell a closed hat from an open one and a kick from a tom. |
+| **Quick setup** | One button: finds which input your mic is on, learns the room noise, then teaches kick, snare and hat (4 takes each). |
+| **Presets** | Bass line, Lead melody, Beatbox kit, Chord pads. |
 | **DSP Lab** | Shows how it works under the hood: YIN pitch tracking, spectral-flux onsets, nearest-neighbour sound matching. |
 
 Defaults: melody on **channel 1**, drums on **channel 10**. You can change both.
 
-## Download
+## Plugin (VST3 / CLAP)
+
+The easiest way to use VoxMIDI: no separate app, no MIDI routing, and everything (including your trained sounds) is saved in your project.
+
+1. Download `voxmidi-plugin-<your system>.zip` from [Releases](https://github.com/liamhiggins2011/voxmidi/releases) and copy the files into your plugin folder:
+   - **Windows:** `VoxMIDI.vst3` → `C:\Program Files\Common Files\VST3\`, `VoxMIDI.clap` → `C:\Program Files\Common Files\CLAP\`
+   - **macOS:** `VoxMIDI.vst3` → `~/Library/Audio/Plug-Ins/VST3/`, `VoxMIDI.clap` → `~/Library/Audio/Plug-Ins/CLAP/`. If macOS blocks it, run `xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/VoxMIDI.vst3`.
+   - **Linux:** `~/.vst3/` and `~/.clap/`
+2. Rescan plugins in your DAW. VoxMIDI shows up as an **instrument**.
+3. Give it your voice, either way:
+   - **Simplest:** put VoxMIDI on the track your mic is recording into (it listens to that track's audio), or
+   - **Instrument track + sidechain:** load VoxMIDI on a MIDI/instrument track and send your vocal track to its **sidechain** input. *Listen to* is on **Auto**, so it uses the sidechain whenever there's sound on it.
+4. Sing or beatbox. Its built-in synth plays straight away. To play your own instruments instead, route the plugin's MIDI output to them and turn **Synth** off:
+   - **Ableton Live:** on another MIDI track set *MIDI From* → the VoxMIDI track → *VoxMIDI*.
+   - **Bitwig:** use a *Note Receiver* on the other track. **REAPER:** a MIDI send from the VoxMIDI track. **Ardour:** connect the track's MIDI out.
+5. In the plugin: click a pad to teach it (4 takes), or **Quick teach** for kick, snare and hat. **Quantize** locks drum hits to your DAW's grid while it plays. **Test** sends a few notes so you can check the routing.
+
+AU (for Logic and GarageBand) isn't available yet: in Logic, use the standalone app below.
+
+## Download the standalone app
 
 Grab the latest build from [**Releases**](https://github.com/liamhiggins2011/voxmidi/releases):
 
@@ -31,13 +53,15 @@ Grab the latest build from [**Releases**](https://github.com/liamhiggins2011/vox
 
 VoxMIDI shows up as a MIDI input called **`VoxMIDI Out`**.
 
-- **macOS & Linux:** the port is created automatically. Nothing to install.
+- **macOS & Linux:** the port is created automatically. Nothing to install. On Linux, VoxMIDI also remembers what you connected it to and reconnects by itself when it or your DAW restarts.
 - **Windows:** Windows can't create virtual MIDI ports on its own, so you need a free loopback cable:
   1. Install [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html) and click **+** to make a port (name it `VoxMIDI` if you like).
   2. Start VoxMIDI. It picks a loopMIDI port automatically, or you can choose one from the **MIDI OUT** menu.
   3. In your DAW, use the loopMIDI port as the input.
 
   If you're on Windows 11 with Windows MIDI Services, its built-in *loopback* endpoints work too.
+
+**Setting up your mic:** click **Quick setup (30 s)** on the Play tab, or **Find my mic** at the top: sing for three seconds and VoxMIDI picks the device and input you're on. **Test** sends a few notes and drum hits so you can check your DAW is receiving.
 
 ### Ableton Live
 
@@ -70,6 +94,10 @@ You need [Rust](https://rustup.rs) (stable).
 #   Debian/Ubuntu: sudo apt install libasound2-dev
 cargo build --release
 ./target/release/voxmidi
+
+# the plugin (VST3 + CLAP land in target/bundled/)
+# Linux also needs: libx11-xcb, libxcb-icccm4, libxcb-dri2-0 and libGL headers
+cargo xtask bundle voxmidi_plugin --release
 ```
 
 Settings are saved to `profile.json` in `~/.config/voxmidi/` (Linux), `~/Library/Application Support/voxmidi/` (macOS) or `%APPDATA%\voxmidi\` (Windows).
