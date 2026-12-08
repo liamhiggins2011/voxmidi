@@ -182,6 +182,13 @@ pub fn apply_preset(s: &mut Settings, which: usize) {
     }
 }
 
+/// Drop trained takes recorded with an older fingerprint layout (they can never match).
+pub fn migrate(s: &mut Settings) {
+    for sl in s.slots.iter_mut() {
+        sl.examples.retain(|e| e.len() == FEAT_LEN);
+    }
+}
+
 /// Notes for a chord built on `root`, using the enabled scale notes when possible.
 pub fn chord_notes(root: i32, mode: usize, mask: &[bool; 12]) -> Vec<i32> {
     match mode {
@@ -271,7 +278,8 @@ pub fn yin(x: &[f32], w: usize, tau_min: usize, tau_max: usize, thresh: f32, out
 pub const FFT_N: usize = 1024;
 pub const BANDS: usize = 16;
 pub const FEAT_FRAMES: usize = 4;
-pub const FEAT_LEN: usize = BANDS + 2;
+/// 16 band shape + centroid + flatness + how low/mid/high energy changes across the window
+pub const FEAT_LEN: usize = BANDS + 2 + 3;
 
 pub struct Spectrum {
     fft: Arc<dyn Fft<f32>>,
@@ -352,18 +360,73 @@ pub fn fingerprint(frames: &[([f32; BANDS], f32, f32)]) -> Vec<f32> {
     let mut v: Vec<f32> = avg.iter().map(|a| (a - mean) / 10.0).collect();
     v.push(((cen.max(50.0) / 50.0).log2() - 4.0) * 1.0);
     v.push(flat * 4.0);
+    // shape over time: a closed hat dies inside the window, an open hat doesn't;
+    // a kick's low end falls away faster than a tom's
+    let group = |b: &[f32; BANDS], r: std::ops::Range<usize>| r.clone().map(|i| b[i]).sum::<f32>() / r.len() as f32;
+    let (first, last) = (&frames[0].0, &frames[frames.len() - 1].0);
+    for r in [0..5, 5..11, 11..BANDS] {
+        v.push((group(last, r.clone()) - group(first, r)) / 10.0);
+    }
     v
 }
 
-fn dist(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>().sqrt()
+/// Per-feature weights learned from the trained takes: features that stay put within each
+/// pad but differ between pads count more (a diagonal Fisher ratio, clamped and normalised).
+pub fn feature_weights(slots: &[Slot]) -> Vec<f32> {
+    let classes: Vec<&Vec<Vec<f32>>> = slots.iter().map(|s| &s.examples).filter(|e| e.iter().filter(|x| x.len() == FEAT_LEN).count() >= 2).collect();
+    if classes.len() < 2 {
+        return vec![1.0; FEAT_LEN];
+    }
+    let mut within = vec![0.0f32; FEAT_LEN];
+    let mut n_within = 0.0f32;
+    let mut means = vec![];
+    for ex in &classes {
+        let ex: Vec<&Vec<f32>> = ex.iter().filter(|x| x.len() == FEAT_LEN).collect();
+        let mut m = vec![0.0f32; FEAT_LEN];
+        for x in &ex {
+            for d in 0..FEAT_LEN {
+                m[d] += x[d] / ex.len() as f32;
+            }
+        }
+        for x in &ex {
+            for d in 0..FEAT_LEN {
+                within[d] += (x[d] - m[d]).powi(2);
+            }
+        }
+        n_within += (ex.len() - 1) as f32;
+        means.push(m);
+    }
+    let mut grand = vec![0.0f32; FEAT_LEN];
+    for m in &means {
+        for d in 0..FEAT_LEN {
+            grand[d] += m[d] / means.len() as f32;
+        }
+    }
+    let mut w: Vec<f32> = (0..FEAT_LEN)
+        .map(|d| {
+            let between = means.iter().map(|m| (m[d] - grand[d]).powi(2)).sum::<f32>() / (means.len() - 1).max(1) as f32;
+            let wv = within[d] / n_within.max(1.0);
+            ((between + 0.01) / (wv + 0.01)).sqrt().clamp(0.3, 4.0)
+        })
+        .collect();
+    let mean = w.iter().sum::<f32>() / FEAT_LEN as f32;
+    w.iter_mut().for_each(|x| *x /= mean);
+    w
+}
+
+fn wdist(a: &[f32], b: &[f32], w: &[f32]) -> f32 {
+    a.iter().zip(b).zip(w).map(|((x, y), k)| k * (x - y) * (x - y)).sum::<f32>().sqrt()
 }
 
 /// Nearest-neighbour match: returns (best slot, per-slot distance) using the mean of the two closest examples.
 pub fn classify(fp: &[f32], slots: &[Slot]) -> Option<(usize, Vec<f32>)> {
+    classify_w(fp, slots, &feature_weights(slots))
+}
+
+fn classify_w(fp: &[f32], slots: &[Slot], w: &[f32]) -> Option<(usize, Vec<f32>)> {
     let mut d = vec![f32::INFINITY; slots.len()];
     for (i, s) in slots.iter().enumerate() {
-        let mut ds: Vec<f32> = s.examples.iter().filter(|e| e.len() == fp.len()).map(|e| dist(fp, e)).collect();
+        let mut ds: Vec<f32> = s.examples.iter().filter(|e| e.len() == fp.len()).map(|e| wdist(fp, e, w)).collect();
         if ds.is_empty() {
             continue;
         }
@@ -377,13 +440,17 @@ pub fn classify(fp: &[f32], slots: &[Slot]) -> Option<(usize, Vec<f32>)> {
 /// How far apart a pad's own takes are: the typical distance from each take to its
 /// nearest sibling. Used to decide when a new sound is too unlike every pad to count.
 pub fn spread(slot: &Slot) -> f32 {
-    let ex = &slot.examples;
+    spread_w(slot, &[1.0; FEAT_LEN])
+}
+
+fn spread_w(slot: &Slot, w: &[f32]) -> f32 {
+    let ex: Vec<&Vec<f32>> = slot.examples.iter().filter(|x| x.len() == FEAT_LEN).collect();
     if ex.len() < 2 {
         return 1.0;
     }
     let mut total = 0.0;
     for (i, a) in ex.iter().enumerate() {
-        let nn = ex.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, b)| dist(a, b)).fold(f32::INFINITY, f32::min);
+        let nn = ex.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, b)| wdist(a, b, w)).fold(f32::INFINITY, f32::min);
         total += nn;
     }
     total / ex.len() as f32
@@ -391,9 +458,10 @@ pub fn spread(slot: &Slot) -> f32 {
 
 /// The best pad for a fingerprint, or None when it is too far from all of them.
 pub fn classify_strict(fp: &[f32], slots: &[Slot], strict: bool) -> (Option<usize>, Vec<f32>) {
-    let Some((best, d)) = classify(fp, slots) else { return (None, vec![]) };
+    let w = feature_weights(slots);
+    let Some((best, d)) = classify_w(fp, slots, &w) else { return (None, vec![]) };
     if strict {
-        let limit = (3.0 * spread(&slots[best])).max(1.4);
+        let limit = (3.0 * spread_w(&slots[best], &w)).max(1.4);
         if d[best] > limit {
             return (None, d);
         }
@@ -1214,5 +1282,148 @@ mod speed {
             let e = t.elapsed().as_secs_f64();
             println!("detail={detail}: 10 s of audio in {:.3} s ({:.1}% of one core, {:.0} us per hop)", e, e / 10.0 * 100.0, e / (x.len() / HOP) as f64 * 1e6);
         }
+    }
+}
+
+#[cfg(test)]
+mod drum_accuracy {
+    //! Synthetic beatbox kit with deliberately confusable pairs (kick/tom, closed/open hat),
+    //! jittered take to take. Trains 4 takes per pad and scores 20 hits per pad.
+    use super::*;
+
+    struct Rng(u32);
+    impl Rng {
+        fn f(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0 as f32 / u32::MAX as f32
+        }
+        fn n(&mut self) -> f32 {
+            self.f() * 2.0 - 1.0
+        }
+    }
+
+    /// kind: 0 kick, 1 snare, 2 closed hat, 3 open hat, 5 tom (pad indices)
+    pub fn hit(sr: f32, kind: usize, r: &mut Rng) -> Vec<f32> {
+        let gain = 10f32.powf((r.n() * 6.0) / 20.0) * 0.5;
+        let p = 1.0 + r.n() * 0.1;
+        let dk = 1.0 + r.n() * 0.2;
+        let len = (0.25 * sr) as usize;
+        let (mut ph, mut lp, mut hp) = (0.0f32, 0.0f32, 0.0f32);
+        (0..len)
+            .map(|i| {
+                let t = i as f32 / sr;
+                let n = r.n();
+                lp += (n - lp) * 0.08;
+                hp = n - lp;
+                let y = match kind {
+                    0 => {
+                        let f = p * (50.0 + 110.0 * (-t * 35.0).exp());
+                        ph += f / sr;
+                        (std::f32::consts::TAU * ph).sin() * (-t * 14.0 * dk).exp() + lp * 0.6 * (-t * 120.0).exp()
+                    }
+                    5 => {
+                        ph += p * 105.0 / sr;
+                        (std::f32::consts::TAU * ph).sin() * (-t * 6.0 * dk).exp() * (1.0 - (-t * 400.0).exp())
+                    }
+                    1 => {
+                        ph += p * 200.0 / sr;
+                        0.4 * (std::f32::consts::TAU * ph).sin() * (-t * 30.0 * dk).exp() + hp * 0.8 * (-t * 18.0 * dk).exp()
+                    }
+                    2 => hp * (-t * 70.0 * dk).exp(),
+                    _ => hp * (-t * 5.0 * dk).exp() * (1.0 - (-t * 300.0).exp()),
+                };
+                y * gain
+            })
+            .collect()
+    }
+
+    fn gap(sr: f32) -> Vec<f32> {
+        vec![0.0; (0.25 * sr) as usize]
+    }
+
+    fn feed(an: &mut Analyzer, s: &mut Settings, x: &[f32]) -> Vec<Vec<u8>> {
+        let mut viz = Viz::default();
+        let mut log = vec![];
+        for c in x.chunks(HOP) {
+            if c.len() < HOP {
+                break;
+            }
+            let mut out = vec![];
+            an.process(c, s, &mut viz, &mut out);
+            log.extend(out.into_iter().filter_map(|o| if let Out::Midi(m) = o { Some(m) } else { None }));
+        }
+        log
+    }
+
+    pub fn accuracy(seed: u32) -> (usize, usize, Vec<Vec<usize>>) {
+        accuracy_s(seed, false)
+    }
+
+    pub fn accuracy_s(seed: u32, strict: bool) -> (usize, usize, Vec<Vec<usize>>) {
+        let sr = 48000.0;
+        let kinds = [0usize, 1, 2, 3, 5];
+        let mut an = Analyzer::new(sr);
+        let mut s = Settings::default();
+        s.pitch_on = false;
+        s.cc_on = false;
+        s.strict_triggers = strict;
+        let mut r = Rng(seed);
+        for &k in &kinds {
+            an.training = Some(k);
+            for _ in 0..4 {
+                let mut x = hit(sr, k, &mut r);
+                x.extend(gap(sr));
+                feed(&mut an, &mut s, &x);
+            }
+        }
+        an.training = None;
+        let (mut ok, mut total) = (0, 0);
+        let mut confusion = vec![vec![0usize; 8]; 8];
+        for _ in 0..20 {
+            for &k in &kinds {
+                let mut x = hit(sr, k, &mut r);
+                x.extend(gap(sr));
+                let log = feed(&mut an, &mut s, &x);
+                total += 1;
+                if let Some(m) = log.iter().find(|m| m[0] == 0x99 && m[2] > 0) {
+                    let got = GM_NOTES.iter().position(|&n| n == m[1]).unwrap_or(7);
+                    confusion[k][got] += 1;
+                    if got == k {
+                        ok += 1;
+                    }
+                }
+            }
+        }
+        (ok, total, confusion)
+    }
+
+    #[test]
+    #[ignore]
+    fn report() {
+        let mut sum = (0, 0);
+        for seed in [11, 222, 3333, 44444] {
+            let (ok, total, c) = accuracy(seed);
+            sum.0 += ok;
+            sum.1 += total;
+            println!("seed {seed}: {ok}/{total}");
+            for k in [0usize, 1, 2, 3, 5] {
+                println!("  {:<10} {:?}", SOUNDS[k], &c[k][..6]);
+            }
+        }
+        println!("TOTAL {}/{} = {:.1}%", sum.0, sum.1, 100.0 * sum.0 as f32 / sum.1 as f32);
+        let strict: usize = [11, 222, 3333, 44444].iter().map(|&k| accuracy_s(k, true).0).sum();
+        println!("STRICT {strict}/400");
+    }
+
+    #[test]
+    fn learned_matcher_tells_confusable_drums_apart() {
+        let (ok, total, c) = accuracy(222);
+        assert!(ok * 100 >= total * 95, "{ok}/{total}");
+        // the pair the old matcher couldn't separate
+        assert!(c[2][2] >= 18 && c[3][3] >= 18, "closed {:?} open {:?}", c[2], c[3]);
+        let (ok, total, _) = accuracy_s(222, true);
+        assert!(ok * 100 >= total * 90, "strict mode rejects real hits: {ok}/{total}");
     }
 }

@@ -112,6 +112,7 @@ impl App {
         if s.vowels.len() != 3 {
             s.vowels = dsp::default_vowels();
         }
+        dsp::migrate(&mut s);
         let engine = Engine::new(s, !check);
         let mut app = App { engine, tab: Tab::Play, ports: list_ports(), ports_at: Instant::now(), saved: String::new(), save_at: Instant::now(), persist: !check, inputs: if check { vec![] } else { list_inputs() }, teach: vec![], calib: None, heard_at: None, rec_msg: String::new(), scan: None, quick: Quick::Off, setup_msg: String::new(), teach_takes: 10 };
         if let Ok(t) = std::env::var("VOXMIDI_TAB") {

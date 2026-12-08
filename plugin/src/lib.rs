@@ -207,6 +207,7 @@ fn fix(s: &mut Settings) {
     if s.vowels.len() != 3 {
         s.vowels = dsp::default_vowels();
     }
+    dsp::migrate(s);
 }
 
 impl VoxMidi {
