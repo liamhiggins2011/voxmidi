@@ -6,6 +6,9 @@ description = "Turn your voice into MIDI: sing melodies, beatbox drums, shape so
 license = "MIT"
 repository = "https://github.com/liamhiggins2011/voxmidi"
 
+[workspace]
+members = [".", "plugin", "xtask"]
+
 [dependencies]
 eframe = "0.31"
 cpal = "0.18.2"
@@ -26,3 +29,5 @@ opt-level = 3
 
 [profile.release]
 opt-level = 3
+lto = "thin"
+strip = true

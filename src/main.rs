@@ -3,6 +3,7 @@ mod dsp;
 mod engine;
 mod recorder;
 mod softrender;
+mod synth;
 mod ui;
 
 use eframe::egui;

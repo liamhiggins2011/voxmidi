@@ -45,7 +45,7 @@ pub const CHORDS: [&str; 5] = ["Off", "Triads", "7ths", "Power", "Octaves"];
 pub const SOUNDS: [&str; 8] = ["Kick", "Snare", "Closed hat", "Open hat", "Clap", "Tom", "Rim", "Crash"];
 pub const GM_NOTES: [u8; 8] = [36, 38, 42, 46, 39, 45, 37, 49];
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Slot {
     pub name: String,
     pub note: u8,
@@ -53,7 +53,7 @@ pub struct Slot {
     pub examples: Vec<Vec<f32>>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct VowelLane {
     pub name: String,
     pub cc: u8,
@@ -74,7 +74,7 @@ pub fn band_shape(b: &[f32; BANDS]) -> Vec<f32> {
     b.iter().map(|x| (x - mean) / 10.0).collect()
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     pub pitch_on: bool,
