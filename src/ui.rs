@@ -213,6 +213,12 @@ impl App {
         }
     }
 
+    /// Whether something is happening that needs smooth, fast redraws.
+    pub fn busy(&self) -> bool {
+        let g = self.engine.shared.lock().unwrap();
+        g.viz.level_db > g.settings.gate_db - 6.0 || g.rec != RecState::Idle || g.training.is_some() || g.vowel_capture.is_some()
+    }
+
     pub fn draw(&mut self, ctx: &egui::Context) {
         if self.ports_at.elapsed().as_secs() > 5 && self.persist {
             self.ports = list_ports();
@@ -375,6 +381,7 @@ impl App {
             });
         });
 
+        self.engine.shared.lock().unwrap().lab_open = self.tab == Tab::Lab;
         let restart = s.input_device != before.input_device || s.input_channel != before.input_channel;
         if s.key != before.key || s.scale != before.scale {
             s.notes = scale_mask(s.key, s.scale);
@@ -1027,6 +1034,8 @@ fn triggers_tab(ui: &mut Ui, s: &mut Settings, v: &Viz, training: Option<(usize,
             let mut ch = s.trig_ch as i32 + 1;
             ui.add(egui::DragValue::new(&mut ch).range(1..=16));
             s.trig_ch = (ch - 1) as u8;
+            ui.checkbox(&mut s.strict_triggers, "Ignore sounds that match no pad")
+                .on_hover_text("A sound has to be close to one of your trained takes to fire a drum, so singing and talking don't set off random pads");
             if ui.button("Forget all").clicked() {
                 acts.push(Act::ClearAll);
             }

@@ -27,6 +27,7 @@ pub struct Shared {
     pub output_ok: bool,
     pub midi_sent: u64,
     pub panic: bool,
+    pub lab_open: bool,
     pub rec: RecState,
     pub take: Take,
     pub play_pos: f64,
@@ -67,6 +68,7 @@ impl Engine {
             output_ok: false,
             midi_sent: 0,
             panic: false,
+            lab_open: false,
             rec: RecState::Idle,
             take: Take::default(),
             play_pos: 0.0,
@@ -225,6 +227,14 @@ fn dsp_thread(sh: Arc<Mutex<Shared>>, sr: f32, mic: Receiver<Vec<f32>>, syn: Sen
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(_) => return,
         }
+        while let Ok(c) = mic.try_recv() {
+            hop.extend(c);
+        }
+        // if the computer stalled, skip ahead instead of running late forever
+        if hop.len() > HOP * 24 {
+            let drop = hop.len() - HOP * 4;
+            hop.drain(..drop);
+        }
         while hop.len() >= HOP {
             let block: Vec<f32> = hop.drain(..HOP).collect();
             let mut g = sh.lock().unwrap();
@@ -236,11 +246,13 @@ fn dsp_thread(sh: Arc<Mutex<Shared>>, sr: f32, mic: Receiver<Vec<f32>>, syn: Sen
             if g.panic {
                 g.panic = false;
                 an.all_off(&g.settings, &mut outs);
+                an.flush_drums(&mut outs);
                 for ch in [g.settings.pitch_ch, g.settings.trig_ch] {
                     outs.push(Out::Midi(vec![0xB0 | ch, 123, 0]));
                 }
             }
             an.training = g.training.map(|t| t.0);
+            an.detail = g.lab_open;
             an.vowel_capture = g.vowel_capture;
             let before = g.training.map(|(s, _)| g.settings.slots[s].examples.len());
             an.process(&block, &mut g.settings, &mut g.viz, &mut outs);

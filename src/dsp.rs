@@ -107,6 +107,7 @@ pub struct Settings {
     pub input_device: Option<String>,
     pub input_channel: usize,
     pub show_guide: bool,
+    pub strict_triggers: bool,
 }
 
 impl Default for Settings {
@@ -144,6 +145,7 @@ impl Default for Settings {
             input_device: None,
             input_channel: 1,
             show_guide: true,
+            strict_triggers: true,
         }
     }
 }
@@ -340,6 +342,33 @@ pub fn classify(fp: &[f32], slots: &[Slot]) -> Option<(usize, Vec<f32>)> {
     Some((best, d))
 }
 
+/// How far apart a pad's own takes are: the typical distance from each take to its
+/// nearest sibling. Used to decide when a new sound is too unlike every pad to count.
+pub fn spread(slot: &Slot) -> f32 {
+    let ex = &slot.examples;
+    if ex.len() < 2 {
+        return 1.0;
+    }
+    let mut total = 0.0;
+    for (i, a) in ex.iter().enumerate() {
+        let nn = ex.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, b)| dist(a, b)).fold(f32::INFINITY, f32::min);
+        total += nn;
+    }
+    total / ex.len() as f32
+}
+
+/// The best pad for a fingerprint, or None when it is too far from all of them.
+pub fn classify_strict(fp: &[f32], slots: &[Slot], strict: bool) -> (Option<usize>, Vec<f32>) {
+    let Some((best, d)) = classify(fp, slots) else { return (None, vec![]) };
+    if strict {
+        let limit = (3.0 * spread(&slots[best])).max(1.4);
+        if d[best] > limit {
+            return (None, d);
+        }
+    }
+    (Some(best), d)
+}
+
 // ---------------------------------------------------------------- analyser
 
 #[derive(Clone)]
@@ -401,8 +430,11 @@ pub struct Analyzer {
     cmndf: Vec<f32>,
     hist: VecDeque<f32>,
     note: Option<i32>,
-    played: Vec<i32>,
-    cand: Option<(i32, u32)>,
+    played: Vec<(u8, i32)>,
+    cand: Option<(i32, u32, f32)>,
+    pending_offs: Vec<(u32, u8, u8)>,
+    pitch_block: u32,
+    pub detail: bool,
     silent_hops: u32,
     last_bend: i32,
     flux_hist: VecDeque<f32>,
@@ -441,6 +473,9 @@ impl Analyzer {
             note: None,
             played: vec![],
             cand: None,
+            pending_offs: vec![],
+            pitch_block: 0,
+            detail: true,
             silent_hops: 0,
             last_bend: 8192,
             flux_hist: VecDeque::from(vec![0.0; 24]),
@@ -458,13 +493,22 @@ impl Analyzer {
         }
     }
 
-    pub fn all_off(&mut self, s: &Settings, out: &mut Vec<Out>) {
-        for &n in &self.played {
-            out.push(Out::Midi(vec![0x80 | s.pitch_ch, n as u8, 0]));
+    /// Release every pitch note (on the channel each one was started on) and any
+    /// drum note still waiting for its note-off.
+    pub fn all_off(&mut self, _s: &Settings, out: &mut Vec<Out>) {
+        for &(ch, n) in &self.played {
+            out.push(Out::Midi(vec![0x80 | ch, n as u8, 0]));
             out.push(Out::SynthOff(n));
         }
         self.played.clear();
         self.note = None;
+        self.cand = None;
+    }
+
+    pub fn flush_drums(&mut self, out: &mut Vec<Out>) {
+        for (_, ch, n) in self.pending_offs.drain(..) {
+            out.push(Out::Midi(vec![0x80 | ch, n, 0]));
+        }
     }
 
     /// Feed one hop of mono samples. Emits MIDI / synth events and updates the visualisation.
@@ -483,7 +527,8 @@ impl Analyzer {
             }
         }
         self.clock += input.len() as f64 / self.sr as f64;
-        let raw: Vec<f32> = self.raw.iter().copied().collect();
+        self.raw.make_contiguous();
+        let raw: &[f32] = self.raw.as_slices().0;
 
         // level
         let tail = &raw[FFT_N - 1024.min(FFT_N)..];
@@ -492,8 +537,8 @@ impl Analyzer {
         let open = level_db > s.gate_db;
 
         // ---- pitch
-        let dec: Vec<f32> = self.decbuf.iter().copied().collect();
-        let res = yin(&dec, self.w, self.tau_min, self.tau_max, 0.15, &mut self.cmndf);
+        self.decbuf.make_contiguous();
+        let res = yin(self.decbuf.as_slices().0, self.w, self.tau_min, self.tau_max, 0.15, &mut self.cmndf);
         let (mut hz, mut conf) = (0.0, 0.0);
         if let Some((tau, c)) = res {
             hz = self.dec_sr / tau;
@@ -515,10 +560,16 @@ impl Analyzer {
             self.hist.clear();
         }
 
-        if s.pitch_on {
-            self.pitch_logic(midi_f, level_db, s, out);
-        } else if !self.played.is_empty() {
-            self.all_off(s, out);
+        // ---- drum note-offs scheduled by earlier hits (so no note is zero-length)
+        let mut i = 0;
+        while i < self.pending_offs.len() {
+            if self.pending_offs[i].0 <= 1 {
+                let (_, ch, n) = self.pending_offs.remove(i);
+                out.push(Out::Midi(vec![0x80 | ch, n, 0]));
+            } else {
+                self.pending_offs[i].0 -= 1;
+                i += 1;
+            }
         }
 
         // ---- spectrum, onsets, triggers
@@ -562,15 +613,40 @@ impl Analyzer {
                     viz.trained = Some((slot, self.clock));
                 }
             } else if s.triggers_on {
-                if let Some((best, d)) = classify(&fp, &s.slots) {
+                let (hit, d) = classify_strict(&fp, &s.slots, s.strict_triggers);
+                viz.last_dists = d;
+                if let Some(best) = hit {
                     let sl = &s.slots[best];
-                    out.push(Out::Midi(vec![0x90 | s.trig_ch, sl.note, vel]));
-                    out.push(Out::Midi(vec![0x80 | s.trig_ch, sl.note, 0]));
+                    let (ch, note) = (s.trig_ch, sl.note);
+                    // a repeat of a note still sounding: end the old one first
+                    if let Some(p) = self.pending_offs.iter().position(|&(_, c, n)| c == ch && n == note) {
+                        self.pending_offs.remove(p);
+                        out.push(Out::Midi(vec![0x80 | ch, note, 0]));
+                    }
+                    out.push(Out::Midi(vec![0x90 | ch, note, vel]));
+                    self.pending_offs.push((((0.06 * self.sr) as usize / HOP).max(2) as u32, ch, note));
                     out.push(Out::Drum(sl.sound, vel as f32 / 127.0));
                     viz.last_hit = Some((best, self.clock));
-                    viz.last_dists = d;
+                    // a drum hit isn't a sung note: hold back pitch for a moment
+                    self.pitch_block = ((0.08 * self.sr) as usize / HOP) as u32;
+                    if self.note.is_some() && self.silent_hops > 0 {
+                        self.all_off(s, out);
+                    }
                 }
             }
+        }
+
+        // ---- pitch to notes
+        if self.pitch_block > 0 {
+            self.pitch_block -= 1;
+        }
+        let guard = self.training.is_some() || self.pitch_block > 0 || (s.triggers_on && self.capture.is_some() && self.note.is_none());
+        if s.pitch_on && !guard {
+            self.pitch_logic(midi_f, level_db, s, out);
+        } else if !s.pitch_on && !self.played.is_empty() {
+            self.all_off(s, out);
+        } else if guard && midi_f.is_nan() {
+            self.pitch_logic(midi_f, level_db, s, out);
         }
 
         // ---- expression
@@ -657,17 +733,22 @@ impl Analyzer {
         viz.conf = conf;
         viz.midi_f = midi_f;
         viz.note = self.note;
-        viz.played = self.played.clone();
+        viz.played = self.played.iter().map(|p| p.1).collect();
         viz.trail.push_back((midi_f, self.note));
         if viz.trail.len() > TRAIL {
             viz.trail.pop_front();
         }
-        viz.cmndf = self.cmndf.clone();
-        viz.yin_wave = dec[dec.len() - self.w - self.tau_max..].to_vec();
         viz.yin_sr = self.dec_sr;
         viz.tau_min = self.tau_min;
-        viz.spectrum = self.spec.mag.clone();
-        viz.spec_hz = (0..FFT_N / 2).map(|k| self.spec.bin_hz(k)).collect();
+        if self.detail {
+            viz.cmndf.clone_from(&self.cmndf);
+            viz.yin_wave.clear();
+            viz.yin_wave.extend(self.decbuf.iter().skip(self.decbuf.len() - self.w - self.tau_max));
+            viz.spectrum.clone_from(&self.spec.mag);
+            if viz.spec_hz.len() != FFT_N / 2 {
+                viz.spec_hz = (0..FFT_N / 2).map(|k| self.spec.bin_hz(k)).collect();
+            }
+        }
         viz.bands = bands;
         viz.flux.push_back((flux, thr, onset));
         if viz.flux.len() > TRAIL {
@@ -683,6 +764,26 @@ impl Analyzer {
         viz.latency_ms = (HOP as f32 / self.sr + (self.w as f32 / 2.0) / self.dec_sr) * 1000.0;
     }
 
+    /// Pitch bend for the voice relative to `note`, as a 14-bit value and in semitones.
+    fn bend_for(&self, midi_f: f32, note: i32, s: &Settings) -> (i32, f32) {
+        let mut semis = midi_f - note as f32;
+        if s.bend_smart {
+            // smart bend: stay at zero while the voice sits near the note,
+            // and only bend once it moves past the stickiness zone
+            let zone = 0.15 + 0.5 * s.stickiness;
+            semis = semis.signum() * (semis.abs() - zone).max(0.0);
+        }
+        let dev = (semis / s.bend_range.max(0.1)).clamp(-1.0, 1.0);
+        ((8192.0 + dev * 8191.0).round() as i32, dev * s.bend_range)
+    }
+
+    fn send_bend(&mut self, v: i32, semis: f32, s: &Settings, out: &mut Vec<Out>) {
+        let v = v.clamp(0, 16383);
+        out.push(Out::Midi(vec![0xE0 | s.pitch_ch, (v & 0x7f) as u8, ((v >> 7) & 0x7f) as u8]));
+        out.push(Out::SynthBend(semis));
+        self.last_bend = v;
+    }
+
     fn pitch_logic(&mut self, midi_f: f32, level_db: f32, s: &Settings, out: &mut Vec<Out>) {
         if midi_f.is_nan() {
             self.silent_hops += 1;
@@ -696,23 +797,36 @@ impl Analyzer {
         let target = snap(midi_f, &s.notes);
         let switch = match self.note {
             None => true,
-            Some(cur) => cur != target && (midi_f - cur as f32).abs() > 0.5 + s.stickiness,
+            Some(cur) => {
+                // stickiness never asks you to sing past the next note itself
+                let need = (0.5 + s.stickiness).min((target - cur).abs() as f32 - 0.15).max(0.5);
+                cur != target && (midi_f - cur as f32).abs() > need
+            }
         };
         if switch {
-            let count = match self.cand {
-                Some((n, c)) if n == target => c + 1,
-                _ => 1,
+            let (count, peak) = match self.cand {
+                Some((n, c, p)) if n == target => (c + 1, p.max(level_db)),
+                _ => (1, level_db),
             };
-            self.cand = Some((target, count));
-            if count >= 3 {
-                let vel = ((level_db + 50.0) / 44.0).clamp(0.05, 1.0);
+            self.cand = Some((target, count, peak));
+            // an octave leap is often a pitch-tracking slip: make it prove itself for longer
+            let leap = self.note.map(|cur| (target - cur).abs() >= 11).unwrap_or(false);
+            let needed = if leap { 7 } else { 3 };
+            if count >= needed {
+                let vel = ((peak + 50.0) / 44.0).clamp(0.05, 1.0);
                 self.all_off(s, out);
+                // set the bend for the new note before it starts, so it never begins out of tune
+                if s.bend_on {
+                    let (v, semis) = self.bend_for(midi_f, target, s);
+                    self.send_bend(v, semis, s, out);
+                }
                 let root = target + s.octave * 12;
+                let ch = s.pitch_ch;
                 for n in chord_notes(root, s.chord, &s.notes) {
-                    if (0..128).contains(&n) {
-                        out.push(Out::Midi(vec![0x90 | s.pitch_ch, n as u8, (vel * 127.0) as u8]));
+                    if (0..128).contains(&n) && !self.played.iter().any(|p| p.1 == n) {
+                        out.push(Out::Midi(vec![0x90 | ch, n as u8, ((vel * 126.0) as u8).max(1)]));
                         out.push(Out::SynthOn(n, vel));
-                        self.played.push(n);
+                        self.played.push((ch, n));
                     }
                 }
                 self.note = Some(target);
@@ -723,25 +837,13 @@ impl Analyzer {
         }
         if s.bend_on {
             if let Some(cur) = self.note {
-                let mut semis = midi_f - cur as f32;
-                if s.bend_smart {
-                    // smart bend: stay at zero while the voice sits near the note,
-                    // and only bend once it moves past the stickiness zone
-                    let zone = 0.15 + 0.5 * s.stickiness;
-                    semis = semis.signum() * (semis.abs() - zone).max(0.0);
-                }
-                let dev = (semis / s.bend_range.max(0.1)).clamp(-1.0, 1.0);
-                let v = (8192.0 + dev * 8191.0) as i32;
-                if (v - self.last_bend).abs() > 40 {
-                    out.push(Out::Midi(vec![0xE0 | s.pitch_ch, (v & 0x7f) as u8, ((v >> 7) & 0x7f) as u8]));
-                    out.push(Out::SynthBend(dev * s.bend_range));
-                    self.last_bend = v;
+                let (v, semis) = self.bend_for(midi_f, cur, s);
+                if (v - self.last_bend).abs() > 40 || (v == 8192 && self.last_bend != 8192) {
+                    self.send_bend(v, semis, s, out);
                 }
             }
         } else if self.last_bend != 8192 {
-            out.push(Out::Midi(vec![0xE0 | s.pitch_ch, 0, 64]));
-            out.push(Out::SynthBend(0.0));
-            self.last_bend = 8192;
+            self.send_bend(8192, 0.0, s, out);
         }
     }
 }
@@ -828,5 +930,257 @@ mod tests {
         assert!(viz.vowel[1] > viz.vowel[0] + 0.2, "aah {:?}", viz.vowel);
         feed(&mut an, &mut s, &mut viz, &ooh);
         assert!(viz.vowel[0] > viz.vowel[1] + 0.2, "ooh {:?}", viz.vowel);
+    }
+    // ---------------------------------------------------------- note correctness
+
+    /// A sung tone: harmonics with vibrato, `cents` deep at 5.5 Hz.
+    fn sung(sr: f32, secs: f32, midi: f32, cents: f32, amp: f32) -> Vec<f32> {
+        let mut ph = 0.0f32;
+        (0..(secs * sr) as usize)
+            .map(|i| {
+                let t = i as f32 / sr;
+                let m = midi + cents / 100.0 * (std::f32::consts::TAU * 5.5 * t).sin();
+                let hz = 440.0 * 2f32.powf((m - 69.0) / 12.0);
+                ph = (ph + hz / sr).fract();
+                let env = (t * 40.0).min(1.0).min((secs - t) * 40.0).max(0.0);
+                (1..8).map(|h| (std::f32::consts::TAU * ph * h as f32).sin() / h as f32).sum::<f32>() * amp * env
+            })
+            .collect()
+    }
+
+    fn run(an: &mut Analyzer, s: &mut Settings, x: &[f32]) -> Vec<(usize, Vec<u8>)> {
+        let mut viz = Viz::default();
+        let mut log = vec![];
+        for (hop, c) in x.chunks(HOP).enumerate() {
+            if c.len() < HOP {
+                break;
+            }
+            let mut out = vec![];
+            an.process(c, s, &mut viz, &mut out);
+            for o in out {
+                if let Out::Midi(m) = o {
+                    log.push((hop, m));
+                }
+            }
+        }
+        log
+    }
+
+    fn note_ons(log: &[(usize, Vec<u8>)], ch: u8) -> Vec<u8> {
+        log.iter().filter(|(_, m)| m[0] == 0x90 | ch && m[2] > 0).map(|(_, m)| m[1]).collect()
+    }
+
+    /// Every note-on has a matching note-off afterwards, and nothing is left hanging.
+    fn balanced(log: &[(usize, Vec<u8>)]) -> bool {
+        let mut on: Vec<(u8, u8)> = vec![];
+        for (_, m) in log {
+            match m[0] & 0xF0 {
+                0x90 if m[2] > 0 => {
+                    if on.contains(&(m[0] & 15, m[1])) {
+                        return false; // double note-on without an off
+                    }
+                    on.push((m[0] & 15, m[1]));
+                }
+                0x80 | 0x90 => on.retain(|&x| x != (m[0] & 15, m[1])),
+                _ => {}
+            }
+        }
+        on.is_empty()
+    }
+
+    fn quiet(sr: f32, secs: f32) -> Vec<f32> {
+        vec![0.0; (secs * sr) as usize]
+    }
+
+    #[test]
+    fn melody_plays_the_right_notes_and_releases_them() {
+        let sr = 48000.0;
+        let mut an = Analyzer::new(sr);
+        let mut s = Settings::default();
+        s.triggers_on = false;
+        s.cc_on = false;
+        let mut x = vec![];
+        for n in [60.0, 64.0, 67.0, 72.0, 62.0, 48.0] {
+            x.extend(sung(sr, 0.35, n, 20.0, 0.3));
+            x.extend(quiet(sr, 0.12));
+        }
+        x.extend(quiet(sr, 0.3));
+        let log = run(&mut an, &mut s, &x);
+        assert_eq!(note_ons(&log, 0), vec![60, 64, 67, 72, 62, 48], "{log:?}");
+        assert!(balanced(&log), "stuck or doubled notes: {log:?}");
+    }
+
+    #[test]
+    fn legato_and_vibrato_do_not_retrigger() {
+        let sr = 48000.0;
+        let mut an = Analyzer::new(sr);
+        let mut s = Settings::default();
+        s.triggers_on = false;
+        s.cc_on = false;
+        // one long wobbly A, then glide straight (no gap) to B
+        let mut x = sung(sr, 1.2, 69.0, 40.0, 0.3);
+        x.truncate(x.len() - (0.02 * sr) as usize);
+        let mut b = sung(sr, 0.6, 71.0, 15.0, 0.3);
+        b.drain(..(0.02 * sr) as usize);
+        x.extend(b);
+        x.extend(quiet(sr, 0.3));
+        let log = run(&mut an, &mut s, &x);
+        assert_eq!(note_ons(&log, 0), vec![69, 71], "{log:?}");
+        assert!(balanced(&log));
+    }
+
+    #[test]
+    fn high_stickiness_still_reaches_the_next_semitone() {
+        let sr = 48000.0;
+        let mut an = Analyzer::new(sr);
+        let mut s = Settings::default();
+        s.scale = 8;
+        s.notes = scale_mask(0, 8);
+        s.stickiness = 1.5;
+        s.triggers_on = false;
+        let mut x = sung(sr, 0.5, 60.0, 0.0, 0.3);
+        x.extend(sung(sr, 0.5, 61.0, 0.0, 0.3));
+        x.extend(quiet(sr, 0.3));
+        let log = run(&mut an, &mut s, &x);
+        assert_eq!(note_ons(&log, 0), vec![60, 61], "{log:?}");
+    }
+
+    #[test]
+    fn notes_off_on_the_channel_they_started_on() {
+        let sr = 48000.0;
+        let mut an = Analyzer::new(sr);
+        let mut s = Settings::default();
+        s.triggers_on = false;
+        let x = sung(sr, 0.4, 64.0, 0.0, 0.3);
+        let mut log = run(&mut an, &mut s, &x);
+        s.pitch_ch = 4; // the person changes the channel while the note is held
+        log.extend(run(&mut an, &mut s, &quiet(sr, 0.3)));
+        assert!(log.iter().any(|(_, m)| m[0] == 0x80 && m[1] == 64), "{log:?}");
+        assert!(balanced(&log));
+    }
+
+    #[test]
+    fn chords_start_together_and_end_together() {
+        let sr = 48000.0;
+        let mut an = Analyzer::new(sr);
+        let mut s = Settings::default();
+        s.triggers_on = false;
+        s.chord = 2;
+        let mut x = sung(sr, 0.4, 60.0, 0.0, 0.3);
+        x.extend(sung(sr, 0.4, 65.0, 0.0, 0.3));
+        x.extend(quiet(sr, 0.3));
+        let log = run(&mut an, &mut s, &x);
+        assert_eq!(note_ons(&log, 0), vec![60, 64, 67, 71, 65, 69, 72, 76], "{log:?}");
+        assert!(balanced(&log));
+    }
+
+    #[test]
+    fn bend_is_set_before_a_new_note_starts() {
+        let sr = 48000.0;
+        let mut an = Analyzer::new(sr);
+        let mut s = Settings::default();
+        s.triggers_on = false;
+        s.bend_on = true;
+        s.bend_smart = false;
+        let mut x = sung(sr, 0.4, 60.4, 0.0, 0.3);
+        x.extend(sung(sr, 0.4, 64.0, 0.0, 0.3));
+        let log = run(&mut an, &mut s, &x);
+        let on = log.iter().position(|(_, m)| m[0] == 0x90 && m[1] == 64).unwrap();
+        let bend = log[..on].iter().rposition(|(_, m)| m[0] == 0xE0).unwrap();
+        // the last bend before the E is near centre, not the +0.4 left over from the C
+        let v = log[bend].1[1] as i32 | (log[bend].1[2] as i32) << 7;
+        assert!((v - 8192).abs() < 600, "bend {v}");
+    }
+
+    fn burst(sr: f32, secs: f32, seed: u32, bright: bool) -> Vec<f32> {
+        let mut r = seed;
+        let mut lp = 0.0f32;
+        (0..(secs * sr) as usize)
+            .map(|i| {
+                r ^= r << 13;
+                r ^= r >> 17;
+                r ^= r << 5;
+                let n = r as f32 / u32::MAX as f32 * 2.0 - 1.0;
+                lp += (n - lp) * if bright { 0.9 } else { 0.05 };
+                let t = i as f32 / sr;
+                let y = if bright { n - lp } else { lp * 6.0 };
+                y * (-t * 30.0).exp() * 0.5
+            })
+            .collect()
+    }
+
+    #[test]
+    fn drum_hits_have_real_length_and_never_hang() {
+        let sr = 48000.0;
+        let mut an = Analyzer::new(sr);
+        let mut s = Settings::default();
+        s.pitch_on = false;
+        s.cc_on = false;
+        an.training = Some(2);
+        for k in 0..6 {
+            let mut x = burst(sr, 0.15, 77 + k, true);
+            x.extend(quiet(sr, 0.15));
+            run(&mut an, &mut s, &x);
+        }
+        an.training = None;
+        assert!(s.slots[2].examples.len() >= 5);
+        let mut x = vec![];
+        for k in 0..4 {
+            x.extend(burst(sr, 0.12, 500 + k, true));
+            x.extend(quiet(sr, 0.18));
+        }
+        let log = run(&mut an, &mut s, &x);
+        let hits: Vec<&(usize, Vec<u8>)> = log.iter().filter(|(_, m)| m[0] == 0x99 && m[2] > 0).collect();
+        assert_eq!(hits.len(), 4, "{log:?}");
+        for (h, m) in &hits {
+            assert_eq!(m[1], 42);
+            let off = log.iter().find(|(t, o)| t > h && o[0] == 0x89 && o[1] == 42);
+            assert!(off.is_some(), "the hit is never released");
+        }
+        assert!(balanced(&log));
+    }
+
+    #[test]
+    fn sounds_unlike_any_pad_are_ignored() {
+        let sr = 48000.0;
+        let mut an = Analyzer::new(sr);
+        let mut s = Settings::default();
+        s.pitch_on = false;
+        an.training = Some(2);
+        for k in 0..6 {
+            let mut x = burst(sr, 0.15, 77 + k, true);
+            x.extend(quiet(sr, 0.15));
+            run(&mut an, &mut s, &x);
+        }
+        an.training = None;
+        // a dark, booming thump the hat pad never heard
+        let mut x = burst(sr, 0.2, 9, false);
+        x.extend(quiet(sr, 0.2));
+        let log = run(&mut an, &mut s, &x);
+        assert!(log.iter().all(|(_, m)| m[0] != 0x99), "fired on a sound it was never taught: {log:?}");
+    }
+}
+
+#[cfg(test)]
+mod speed {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn realtime_factor() {
+        let sr = 48000.0;
+        let mut an = Analyzer::new(sr);
+        let mut s = Settings::default();
+        let mut viz = Viz::default();
+        let x: Vec<f32> = (0..(sr as usize * 10)).map(|i| (i as f32 * 0.0577).sin() * 0.3).collect();
+        for detail in [true, false] {
+            an.detail = detail;
+            let t = std::time::Instant::now();
+            for c in x.chunks(HOP) {
+                let mut out = vec![];
+                an.process(c, &mut s, &mut viz, &mut out);
+            }
+            let e = t.elapsed().as_secs_f64();
+            println!("detail={detail}: 10 s of audio in {:.3} s ({:.1}% of one core, {:.0} us per hop)", e, e / 10.0 * 100.0, e / (x.len() / HOP) as f64 * 1e6);
+        }
     }
 }

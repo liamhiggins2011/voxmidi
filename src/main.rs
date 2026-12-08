@@ -87,7 +87,9 @@ impl eframe::App for Shell {
                 }
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(16));
+        // smooth while you're making sound, gentler on the computer while it's quiet
+        let wait = if self.shot.is_some() || self.app.busy() { 16 } else { 50 };
+        ctx.request_repaint_after(Duration::from_millis(wait));
     }
 }
 
