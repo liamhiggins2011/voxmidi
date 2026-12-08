@@ -31,6 +31,10 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libgl1-mesa-dev libxcursor-dev libxrandr-dev libxi-dev
 
+      - name: Test
+        if: runner.os == 'Linux'
+        run: cargo test --release
+
       - name: Build (Linux / Windows)
         if: runner.os != 'macOS'
         run: cargo build --release
