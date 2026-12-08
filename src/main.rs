@@ -1,3 +1,4 @@
+mod autolink;
 mod dsp;
 mod engine;
 mod recorder;

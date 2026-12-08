@@ -108,6 +108,8 @@ pub struct Settings {
     pub input_channel: usize,
     pub show_guide: bool,
     pub strict_triggers: bool,
+    /// Linux: DAW inputs "VoxMIDI Out" was last wired to (auto-reconnect)
+    pub midi_links: Vec<String>,
 }
 
 impl Default for Settings {
@@ -146,6 +148,7 @@ impl Default for Settings {
             input_channel: 1,
             show_guide: true,
             strict_triggers: true,
+            midi_links: vec![],
         }
     }
 }

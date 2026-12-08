@@ -391,7 +391,9 @@ impl App {
             // trained examples belong to the engine; keep its copy
             let ex: Vec<_> = g.settings.slots.iter().map(|x| x.examples.clone()).collect();
             let vt: Vec<_> = g.settings.vowels.iter().map(|x| x.template.clone()).collect();
+            let links = std::mem::take(&mut g.settings.midi_links);
             g.settings = s;
+            g.settings.midi_links = links;
             for (sl, e) in g.settings.slots.iter_mut().zip(ex) {
                 sl.examples = e;
             }

@@ -99,6 +99,7 @@ impl Engine {
             }
             let sh = shared.clone();
             std::thread::spawn(move || midi_thread(midi_rx, sh));
+            crate::autolink::spawn(shared.clone());
         }
         let sh = shared.clone();
         let (syn2, midi2) = (syn_tx.clone(), midi_tx.clone());
