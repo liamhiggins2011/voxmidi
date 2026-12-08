@@ -96,6 +96,28 @@ impl eframe::App for Shell {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--scan-mic") {
+        // diagnostic: listen to every input channel for 3 s and print the peaks
+        let want = args.iter().position(|a| a == "--scan-mic").and_then(|i| args.get(i + 1).cloned());
+        if want.as_deref() == Some("list") {
+            for (k, d) in engine::list_inputs() {
+                println!("{d}  [{k}]");
+            }
+            return Ok(());
+        }
+        let Some(sc) = engine::ChannelScan::start(want.as_deref().filter(|w| *w != "all")) else {
+            eprintln!("couldn't open the default input");
+            std::process::exit(1);
+        };
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        for (_, name, peaks) in &sc.inputs {
+            for (i, (loud, rise)) in peaks.lock().unwrap().levels().iter().enumerate() {
+                println!("{name} input {:2}: {:6.1} dB, rose {:5.1} dB", i + 1, loud, rise);
+            }
+        }
+        println!("best: {:?}", sc.best());
+        return Ok(());
+    }
     let shot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1).cloned());
 
     let mut viewport = egui::ViewportBuilder::default()

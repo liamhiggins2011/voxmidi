@@ -37,7 +37,9 @@ enum Tab {
 }
 
 enum Act {
-    Train(usize),
+    Train(usize, usize),
+    FindMic,
+    QuickSetup,
     StopTrain,
     Clear(usize),
     ClearAll,
@@ -63,12 +65,27 @@ pub struct App {
     saved: String,
     save_at: Instant,
     persist: bool,
-    inputs: Vec<String>,
+    inputs: Vec<(String, String)>,
     teach: Vec<usize>,
     calib: Option<(Instant, f32)>,
     heard_at: Option<Instant>,
     rec_msg: String,
+    scan: Option<crate::engine::ChannelScan>,
+    quick: Quick,
+    setup_msg: String,
+    teach_takes: usize,
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Quick {
+    Off,
+    Mic,
+    Quiet,
+    Teach,
+}
+
+const SCAN_SECS: f32 = 3.5;
+const QUICK_TAKES: usize = 4;
 
 fn profile_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -95,7 +112,7 @@ impl App {
             s.vowels = dsp::default_vowels();
         }
         let engine = Engine::new(s, !check);
-        let mut app = App { engine, tab: Tab::Play, ports: list_ports(), ports_at: Instant::now(), saved: String::new(), save_at: Instant::now(), persist: !check, inputs: if check { vec![] } else { list_inputs() }, teach: vec![], calib: None, heard_at: None, rec_msg: String::new() };
+        let mut app = App { engine, tab: Tab::Play, ports: list_ports(), ports_at: Instant::now(), saved: String::new(), save_at: Instant::now(), persist: !check, inputs: if check { vec![] } else { list_inputs() }, teach: vec![], calib: None, heard_at: None, rec_msg: String::new(), scan: None, quick: Quick::Off, setup_msg: String::new(), teach_takes: 10 };
         if let Ok(t) = std::env::var("VOXMIDI_TAB") {
             app.tab = match t.as_str() {
                 "pitch" => Tab::Pitch,
@@ -147,16 +164,32 @@ impl App {
                 self.calib = Some((Instant::now(), -100.0));
                 return;
             }
+            Act::FindMic => {
+                self.scan = crate::engine::ChannelScan::start(None);
+                self.inputs = list_inputs();
+                self.setup_msg = if self.scan.is_some() { String::new() } else { "Couldn't open that input to look for the mic".into() };
+                if self.scan.is_none() {
+                    self.quick = Quick::Off;
+                }
+                return;
+            }
+            Act::QuickSetup => {
+                self.quick = Quick::Mic;
+                self.act(Act::FindMic);
+                return;
+            }
             Act::TeachAll => {
                 let q: Vec<usize> = {
                     let g = self.engine.shared.lock().unwrap();
-                    let q: Vec<usize> = (0..4).filter(|&i| g.settings.slots[i].examples.is_empty()).collect();
+                    let n = if self.quick == Quick::Teach { 3 } else { 4 };
+                    let q: Vec<usize> = (0..n).filter(|&i| g.settings.slots[i].examples.is_empty()).collect();
                     if q.is_empty() {
-                        (0..4).collect()
+                        (0..n).collect()
                     } else {
                         q
                     }
                 };
+                self.teach_takes = if self.quick == Quick::Teach { QUICK_TAKES } else { 10 };
                 self.teach = q;
                 return;
             }
@@ -201,7 +234,7 @@ impl App {
         }
         let mut g = self.engine.shared.lock().unwrap();
         match a {
-            Act::Train(i) => g.training = Some((i, 10)),
+            Act::Train(i, n) => g.training = Some((i, n)),
             Act::CaptureVowel(l) => g.vowel_capture = Some(l),
             Act::ClearVowel(l) => g.settings.vowels[l].template.clear(),
             Act::StopTrain => g.training = None,
@@ -257,8 +290,43 @@ impl App {
         }
         if training.is_none() && !self.teach.is_empty() {
             let i = self.teach.remove(0);
-            acts.push(Act::Train(i));
+            acts.push(Act::Train(i, self.teach_takes));
         }
+        // ---- mic finder + quick setup
+        let mut scan_left = None;
+        if let Some(sc) = &self.scan {
+            let t = sc.started.elapsed().as_secs_f32();
+            if t >= SCAN_SECS {
+                match sc.best() {
+                    Some((key, name, c, db)) => {
+                        s.input_device = key;
+                        s.input_channel = c;
+                        self.setup_msg = format!("Found your mic: {name}, input {c} ({db:.0} dB)");
+                        if self.quick == Quick::Mic {
+                            self.quick = Quick::Quiet;
+                            acts.push(Act::Calibrate);
+                        }
+                    }
+                    None => {
+                        self.setup_msg = "Didn't hear anything. Turn up the gain knob on your interface, or pick another device at the top.".into();
+                        self.quick = Quick::Off;
+                    }
+                }
+                self.scan = None;
+            } else {
+                scan_left = Some(SCAN_SECS - t);
+                ctx.request_repaint();
+            }
+        }
+        if self.quick == Quick::Quiet && self.calib.is_none() && !acts.iter().any(|a| matches!(a, Act::Calibrate)) {
+            self.quick = Quick::Teach;
+            acts.push(Act::TeachAll);
+        } else if self.quick == Quick::Teach && self.teach.is_empty() && training.is_none() && !acts.iter().any(|a| matches!(a, Act::TeachAll | Act::Train(..))) {
+            self.quick = Quick::Off;
+            self.teach_takes = 10;
+            self.setup_msg = "All set! Sing or beatbox, and your music app gets the notes.".into();
+        }
+        let gs = GuideState { scan_left, msg: self.setup_msg.clone(), quick: self.quick != Quick::Off };
         let teaching_more = self.teach.len();
 
         egui::TopBottomPanel::top("top").frame(egui::Frame::default().fill(PANEL).inner_margin(egui::Margin::symmetric(16, 10))).show(ctx, |ui| {
@@ -266,18 +334,24 @@ impl App {
                 logo(ui);
                 ui.add_space(18.0);
                 ui.label(RichText::new("INPUT").small().color(DIM));
-                let dev_label = s.input_device.clone().unwrap_or_else(|| format!("Default ({input_name})"));
+                let dev_label = match &s.input_device {
+                    None => format!("Default ({input_name})"),
+                    Some(k) => self.inputs.iter().find(|(kk, _)| kk == k).map(|(_, l)| l.clone()).unwrap_or_else(|| input_name.clone()),
+                };
                 egui::ComboBox::from_id_salt("indev")
                     .selected_text(dev_label)
                     .width(170.0)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut s.input_device, None, "Default microphone");
-                        for d in &self.inputs {
-                            ui.selectable_value(&mut s.input_device, Some(d.clone()), d);
+                        for (k, l) in &self.inputs {
+                            ui.selectable_value(&mut s.input_device, Some(k.clone()), l);
                         }
                     })
                     .response
                     .on_hover_text("Which microphone or audio interface to listen to");
+                if ui.small_button("Find my mic").on_hover_text("Sing for 3 seconds: it listens to every input and picks the one you're on").clicked() {
+                    acts.push(Act::FindMic);
+                }
                 if in_chans > 1 {
                     let ch_label = if s.input_channel == 0 { "All mixed".to_string() } else { format!("Input {}", s.input_channel) };
                     egui::ComboBox::from_id_salt("inch")
@@ -369,7 +443,7 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| match self.tab {
                 Tab::Play => {
                     if s.show_guide {
-                        guide(ui, &mut s, heard, calib_left, &midi_status, &mut acts);
+                        guide(ui, &mut s, heard, calib_left, &gs, &midi_status, &mut acts);
                         ui.add_space(10.0);
                     }
                     play_tab(ui, &mut s, &viz, training)
@@ -600,7 +674,13 @@ fn mode_button(ui: &mut Ui, label: &str, p: bool, t: bool, s: &mut Settings) {
     }
 }
 
-fn guide(ui: &mut Ui, s: &mut Settings, heard: bool, calib_left: Option<f32>, midi_status: &str, acts: &mut Vec<Act>) {
+struct GuideState {
+    scan_left: Option<f32>,
+    msg: String,
+    quick: bool,
+}
+
+fn guide(ui: &mut Ui, s: &mut Settings, heard: bool, calib_left: Option<f32>, gs: &GuideState, midi_status: &str, acts: &mut Vec<Act>) {
     egui::Frame::default()
         .fill(Color32::from_rgb(34, 30, 56))
         .stroke(Stroke::new(1.0, Color32::from_rgb(70, 60, 110)))
@@ -609,6 +689,14 @@ fn guide(ui: &mut Ui, s: &mut Settings, heard: bool, calib_left: Option<f32>, mi
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("GETTING STARTED").small().strong().color(VIOLET));
+                ui.add_space(10.0);
+                let qb = egui::Button::new(RichText::new("⚡ Quick setup (30 s)").strong().color(Color32::WHITE)).fill(VIOLET).corner_radius(CornerRadius::same(10));
+                if ui.add_enabled(!gs.quick, qb).on_hover_text("Finds your mic, learns the room noise, then teaches kick, snare and hat with 4 takes each").clicked() {
+                    acts.push(Act::QuickSetup);
+                }
+                if !gs.msg.is_empty() {
+                    ui.label(RichText::new(&gs.msg).small().color(if gs.msg.starts_with("Didn't") || gs.msg.starts_with("Couldn't") { AMBER } else { TEAL }));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Hide this guide").clicked() {
                         s.show_guide = false;
@@ -619,16 +707,23 @@ fn guide(ui: &mut Ui, s: &mut Settings, heard: bool, calib_left: Option<f32>, mi
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
                 step(ui, 1, "Check your mic", heard, w, |ui| {
-                    if let Some(left) = calib_left {
+                    if let Some(left) = gs.scan_left {
+                        ui.label(RichText::new(format!("Sing or talk now... {:.0}", left.ceil())).color(AMBER));
+                    } else if let Some(left) = calib_left {
                         ui.label(RichText::new(format!("Stay quiet... {:.0}", left.ceil())).color(AMBER));
                     } else if heard {
                         ui.label(RichText::new("Hearing you. The meter at the top moves when you make a sound.").small().color(DIM));
                     } else {
                         ui.label(RichText::new("Make a sound. If the meter at the top doesn't move, pick another microphone or input there.").small().color(DIM));
                     }
-                    if ui.button("Ignore background noise").on_hover_text("Listens to the room for 2 seconds, then ignores anything that quiet").clicked() {
-                        acts.push(Act::Calibrate);
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Find my mic").on_hover_text("Sing for 3 seconds: it listens to every input of your interface and picks the one you're on").clicked() {
+                            acts.push(Act::FindMic);
+                        }
+                        if ui.button("Ignore background noise").on_hover_text("Listens to the room for 2 seconds, then ignores anything that quiet").clicked() {
+                            acts.push(Act::Calibrate);
+                        }
+                    });
                 });
                 step(ui, 2, "What will you do?", false, w, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -640,7 +735,7 @@ fn guide(ui: &mut Ui, s: &mut Settings, heard: bool, calib_left: Option<f32>, mi
                 });
                 let trained = s.slots.iter().filter(|x| !x.examples.is_empty()).count();
                 step(ui, 3, "Teach your drum sounds", trained >= 2, w, |ui| {
-                    ui.label(RichText::new(format!("{trained} of 8 pads know your sounds. It walks you through kick, snare and hats, 10 takes each.")).small().color(DIM));
+                    ui.label(RichText::new(format!("{trained} of 8 pads know your sounds. It walks you through kick, snare and hats.")).small().color(DIM));
                     if ui.button("Teach my sounds").clicked() {
                         acts.push(Act::TeachAll);
                     }
@@ -1095,7 +1190,7 @@ fn triggers_tab(ui: &mut Ui, s: &mut Settings, v: &Viz, training: Option<(usize,
                                         acts.push(Act::StopTrain);
                                     }
                                 } else if ui.add(egui::Button::new("Train").fill(PANEL2)).clicked() {
-                                    acts.push(Act::Train(i));
+                                    acts.push(Act::Train(i, 10));
                                 }
                                 if ui.button("Clear").clicked() {
                                     acts.push(Act::Clear(i));

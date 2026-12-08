@@ -38,6 +38,7 @@ pub struct Shared {
 pub struct Engine {
     pub shared: Arc<Mutex<Shared>>,
     _streams: Vec<cpal::Stream>,
+    _capture: Option<InputHandle>,
     syn_tx: Sender<Syn>,
     midi_tx: Sender<Vec<u8>>,
     pass_tx: SyncSender<Vec<f32>>,
@@ -76,6 +77,7 @@ impl Engine {
             stop_play: false,
         }));
         let mut streams = vec![];
+        let mut capture = None;
         let (mic_tx, mic_rx) = channel::<Vec<f32>>();
         let (syn_tx, syn_rx) = channel::<Syn>();
         let (midi_tx, midi_rx) = channel::<Vec<u8>>();
@@ -83,13 +85,13 @@ impl Engine {
         let mut in_sr = 48000.0;
         let mut out_sr = 48000.0;
         if audio {
-            if let Some((st, sr, name, chans)) = start_input(mic_tx, dev.as_deref(), chsel) {
+            if let Some((h, sr, name, chans)) = start_input(mic_tx, dev.as_deref(), chsel) {
                 in_sr = sr;
                 let mut g = shared.lock().unwrap();
                 g.input_name = name;
                 g.input_channels = chans;
                 drop(g);
-                streams.push(st);
+                capture = Some(h);
             }
             if let Some((st, sr)) = start_output(syn_rx, pass_rx) {
                 out_sr = sr;
@@ -104,7 +106,7 @@ impl Engine {
         let sh = shared.clone();
         let (syn2, midi2) = (syn_tx.clone(), midi_tx.clone());
         std::thread::spawn(move || dsp_thread(sh, in_sr, mic_rx, syn_tx, midi_tx));
-        Engine { shared, _streams: streams, syn_tx: syn2, midi_tx: midi2, pass_tx, out_sr }
+        Engine { shared, _streams: streams, _capture: capture, syn_tx: syn2, midi_tx: midi2, pass_tx, out_sr }
     }
 
     pub fn start_recording(&self) {
@@ -306,12 +308,116 @@ fn dsp_thread(sh: Arc<Mutex<Shared>>, sr: f32, mic: Receiver<Vec<f32>>, syn: Sen
     }
 }
 
-pub fn list_inputs() -> Vec<String> {
-    let host = cpal::default_host();
-    match host.input_devices() {
-        Ok(it) => it.filter_map(|d| d.description().ok().map(|x| x.name().to_string())).collect(),
-        Err(_) => vec![],
+/// Input choices as (key stored in settings, label shown). On Linux with PipeWire these are
+/// the real sources ("pw:<node>"), each with all its channels; elsewhere, cpal devices.
+pub fn list_inputs() -> Vec<(String, String)> {
+    let pw = pw_sources();
+    if !pw.is_empty() {
+        return pw.into_iter().map(|(n, d, _)| (format!("pw:{n}"), d)).collect();
     }
+    let host = cpal::default_host();
+    let mut v: Vec<(String, String)> = match host.input_devices() {
+        Ok(it) => it.filter_map(|d| d.description().ok().map(|x| (x.name().to_string(), x.name().to_string()))).collect(),
+        Err(_) => vec![],
+    };
+    v.dedup();
+    v
+}
+
+/// PipeWire capture sources (node name, description, channels), monitors left out.
+pub fn pw_sources() -> Vec<(String, String, usize)> {
+    if !cfg!(target_os = "linux") {
+        return vec![];
+    }
+    let Ok(o) = std::process::Command::new("pactl").args(["--format=json", "list", "sources"]).output() else { return vec![] };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&o.stdout) else { return vec![] };
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| {
+                    let name = s.get("name")?.as_str()?.to_string();
+                    if name.ends_with(".monitor") {
+                        return None;
+                    }
+                    let desc = s.get("description").and_then(|d| d.as_str()).unwrap_or(&name).to_string();
+                    let ch = s.get("channel_map").and_then(|c| c.as_str()).map(|c| c.split(',').count()).unwrap_or(2);
+                    Some((name, desc, ch))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub enum InputHandle {
+    Cpal(cpal::Stream),
+    Pw(PwCapture),
+}
+
+const PW_RATE: f32 = 48000.0;
+
+/// A `pw-record` child streaming raw float frames of one PipeWire source.
+pub struct PwCapture(std::process::Child);
+
+impl Drop for PwCapture {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// (node, description, channels) when `want` names a PipeWire source and pw-record exists.
+fn pw_target(want: Option<&str>) -> Option<(String, String, usize)> {
+    let node = want?.strip_prefix("pw:")?;
+    std::process::Command::new("pw-record").arg("--version").output().ok()?;
+    pw_sources().into_iter().find(|(n, _, _)| n == node)
+}
+
+fn pw_capture(node: &str, ch: usize, mut on: impl FnMut(&[f32]) + Send + 'static) -> Option<PwCapture> {
+    use std::io::Read;
+    let mut child = std::process::Command::new("pw-record")
+        .args(["--target", node, "--channels", &ch.to_string(), "--format", "f32", "--rate", "48000", "--latency", "256", "--raw", "-"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    std::thread::spawn(move || {
+        let frame = 4 * ch;
+        let mut buf = vec![0u8; 256 * frame];
+        let mut carry: Vec<u8> = vec![];
+        loop {
+            let n = match out.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            carry.extend_from_slice(&buf[..n]);
+            let whole = carry.len() / frame * frame;
+            if whole == 0 {
+                continue;
+            }
+            let x: Vec<f32> = carry[..whole].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            carry.drain(..whole);
+            on(&x);
+        }
+    });
+    Some(PwCapture(child))
+}
+
+/// Open an input: "pw:<node>" targets one PipeWire source with all its channels;
+/// anything else is a cpal device name; None is the system default.
+fn open_input(want: Option<&str>) -> Option<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String)> {
+    let host = cpal::default_host();
+    if want.map(|w| w.starts_with("pw:")).unwrap_or(false) {
+        // pw-record isn't available: fall back to the system default input
+        return open_input(None);
+    }
+    let device = want
+        .and_then(|w| host.input_devices().ok()?.find(|d| d.description().map(|x| x.name() == w).unwrap_or(false)))
+        .or_else(|| host.default_input_device())?;
+    let name = device.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "microphone".into());
+    let def = device.default_input_config().ok()?;
+    let fmt = def.sample_format();
+    Some((device, def.into(), fmt, name))
 }
 
 /// Pick one channel (1-based) of a frame, or average all of them when `sel` is 0.
@@ -323,15 +429,14 @@ fn pick(f: &[f32], sel: usize) -> f32 {
     }
 }
 
-fn start_input(tx: Sender<Vec<f32>>, want: Option<&str>, sel: usize) -> Option<(cpal::Stream, f32, String, usize)> {
-    let host = cpal::default_host();
-    let device = want
-        .and_then(|w| host.input_devices().ok()?.find(|d| d.description().map(|x| x.name() == w).unwrap_or(false)))
-        .or_else(|| host.default_input_device())?;
-    let name = device.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "microphone".into());
-    let def = device.default_input_config().ok()?;
-    let fmt = def.sample_format();
-    let config: cpal::StreamConfig = def.into();
+fn start_input(tx: Sender<Vec<f32>>, want: Option<&str>, sel: usize) -> Option<(InputHandle, f32, String, usize)> {
+    if let Some((node, desc, ch)) = pw_target(want) {
+        let cap = pw_capture(&node, ch, move |x| {
+            let _ = tx.send(x.chunks(ch).map(|f| pick(f, sel)).collect());
+        })?;
+        return Some((InputHandle::Pw(cap), PW_RATE, desc, ch));
+    }
+    let (device, config, fmt, name) = open_input(want)?;
     let sr = config.sample_rate as f32;
     let ch = config.channels as usize;
     let err = |e| eprintln!("input: {e}");
@@ -355,7 +460,7 @@ fn start_input(tx: Sender<Vec<f32>>, want: Option<&str>, sel: usize) -> Option<(
     }
     .ok()?;
     stream.play().ok()?;
-    Some((stream, sr, name, ch))
+    Some((InputHandle::Cpal(stream), sr, name, ch))
 }
 
 struct Voice {
@@ -588,5 +693,165 @@ fn midi_thread(rx: Receiver<Vec<u8>>, sh: Arc<Mutex<Shared>>) {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => return,
         }
+    }
+}
+
+/// Listens to every channel of one or more inputs at once and keeps each channel's peak,
+/// so the app can find which device and input the mic is plugged into.
+pub struct ChannelScan {
+    pub inputs: Vec<(Option<String>, String, Arc<Mutex<ScanStats>>)>,
+    pub started: Instant,
+    _streams: Vec<InputHandle>,
+}
+
+fn peak_stream(want: Option<&str>) -> Option<(InputHandle, String, Arc<Mutex<ScanStats>>)> {
+    if let Some((node, desc, ch)) = pw_target(want) {
+        let peaks = Arc::new(Mutex::new(ScanStats::new(ch)));
+        let p = peaks.clone();
+        let cap = pw_capture(&node, ch, move |x| p.lock().unwrap().push(x))?;
+        return Some((InputHandle::Pw(cap), desc, peaks));
+    }
+    let (device, config, fmt, name) = open_input(want)?;
+    let ch = (config.channels as usize).max(1);
+    let peaks = Arc::new(Mutex::new(ScanStats::new(ch)));
+    let p = peaks.clone();
+    let err = |e| eprintln!("scan: {e}");
+    let stream = match fmt {
+        cpal::SampleFormat::I16 => device.build_input_stream(
+            config,
+            move |d: &[i16], _: &cpal::InputCallbackInfo| {
+                let x: Vec<f32> = d.iter().map(|&s| s as f32 / 32768.0).collect();
+                p.lock().unwrap().push(&x);
+            },
+            err,
+            None,
+        ),
+        _ => device.build_input_stream(
+            config,
+            move |d: &[f32], _: &cpal::InputCallbackInfo| p.lock().unwrap().push(d),
+            err,
+            None,
+        ),
+    };
+    let stream = stream.ok()?;
+    stream.play().ok()?;
+    Some((InputHandle::Cpal(stream), name, peaks))
+}
+
+impl ChannelScan {
+    /// Scan one input, or every input when `want` is None.
+    pub fn start(want: Option<&str>) -> Option<ChannelScan> {
+        let keys: Vec<Option<String>> = match want {
+            Some(w) => vec![Some(w.to_string())],
+            None => {
+                let all: Vec<Option<String>> = list_inputs().into_iter().map(|(k, _)| Some(k)).collect();
+                if all.is_empty() {
+                    vec![None]
+                } else {
+                    all
+                }
+            }
+        };
+        let mut inputs = vec![];
+        let mut streams = vec![];
+        for k in keys {
+            if let Some((st, name, peaks)) = peak_stream(k.as_deref()) {
+                inputs.push((k, name, peaks));
+                streams.push(st);
+            }
+        }
+        (!inputs.is_empty()).then(|| ChannelScan { inputs, started: Instant::now(), _streams: streams })
+    }
+
+    /// The loudest (input key, input name, channel 1-based, dB), if anything was heard.
+    pub fn best(&self) -> Option<(Option<String>, String, usize, f32)> {
+        let mut best: Option<(Option<String>, String, usize, f32)> = None;
+        for (k, name, peaks) in &self.inputs {
+            if let Some((c, db)) = peaks.lock().unwrap().best() {
+                if best.as_ref().map(|b| db > b.3).unwrap_or(true) {
+                    best = Some((k.clone(), name.clone(), c, db));
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Per-channel loudness over ~20 ms blocks. A channel with a voice on it jumps well above
+/// its own background level; a noisy but unused input stays flat.
+pub struct ScanStats {
+    ch: usize,
+    acc: Vec<f32>,
+    n: usize,
+    pub blocks: Vec<Vec<f32>>, // per channel, block levels in dB
+}
+
+const SCAN_BLOCK: usize = 1024;
+
+impl ScanStats {
+    pub fn new(ch: usize) -> Self {
+        ScanStats { ch, acc: vec![0.0; ch], n: 0, blocks: vec![vec![]; ch] }
+    }
+
+    pub fn push(&mut self, x: &[f32]) {
+        for f in x.chunks_exact(self.ch) {
+            for (a, &s) in self.acc.iter_mut().zip(f) {
+                *a += s * s;
+            }
+            self.n += 1;
+            if self.n == SCAN_BLOCK {
+                for (i, a) in self.acc.iter_mut().enumerate() {
+                    self.blocks[i].push(10.0 * (*a / SCAN_BLOCK as f32).max(1e-12).log10());
+                    *a = 0.0;
+                }
+                self.n = 0;
+            }
+        }
+    }
+
+    /// (loud dB, how far it rose above its own floor in dB) per channel.
+    pub fn levels(&self) -> Vec<(f32, f32)> {
+        self.blocks.iter().map(|b| channel_score(b)).collect()
+    }
+
+    pub fn best(&self) -> Option<(usize, f32)> {
+        best_channel(&self.levels())
+    }
+}
+
+pub fn channel_score(blocks: &[f32]) -> (f32, f32) {
+    if blocks.is_empty() {
+        return (-120.0, 0.0);
+    }
+    let mut v = blocks.to_vec();
+    v.sort_by(|a, b| a.total_cmp(b));
+    let floor = v[v.len() / 5]; // quiet moments
+    let loud = v[(v.len() * 95 / 100).min(v.len() - 1)]; // ignore one-off clicks
+    (loud, loud - floor)
+}
+
+/// Best channel (1-based) and its level: it must be audible and clearly rise above its floor.
+pub fn best_channel(levels: &[(f32, f32)]) -> Option<(usize, f32)> {
+    levels
+        .iter()
+        .enumerate()
+        .filter(|(_, (loud, rise))| *loud > -60.0 && *rise > 12.0)
+        .max_by(|a, b| (a.1 .1).total_cmp(&b.1 .1))
+        .map(|(i, (loud, _))| (i + 1, *loud))
+}
+
+#[cfg(test)]
+mod scan_tests {
+    #[test]
+    fn picks_the_channel_that_rises_not_the_noisiest() {
+        // ch1: steady hum at -26 dB; ch2: quiet floor, then a voice at -20 dB
+        let hum = vec![-26.0; 100];
+        let mut voice = vec![-80.0; 60];
+        voice.extend(vec![-20.0; 40]);
+        let l = vec![super::channel_score(&hum), super::channel_score(&voice)];
+        assert_eq!(super::best_channel(&l).map(|x| x.0), Some(2));
+        // nobody sang
+        let l = vec![super::channel_score(&hum), super::channel_score(&vec![-80.0; 100])];
+        assert_eq!(super::best_channel(&l), None);
     }
 }
